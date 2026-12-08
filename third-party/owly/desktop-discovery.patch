@@ -1,0 +1,254 @@
+diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
+index 471c2f7..2397bfa 100644
+--- a/crates/owly-cli/src/airdrop.rs
++++ b/crates/owly-cli/src/airdrop.rs
+@@ -8,6 +8,7 @@
+ //! tries the radio's AWDL peers beside mDNS (DISC-5), both as owlyd's D-Bus
+ //! API says.
+ 
++use std::cell::RefCell;
+ use std::collections::BTreeSet;
+ use std::io;
+ use std::net::{Ipv6Addr, SocketAddrV6};
+@@ -83,6 +84,9 @@ pub struct BrowseArgs {
+     /// Don't send the BLE advert that wakes Apple receivers (BLE-1).
+     #[arg(long)]
+     no_ble: bool,
++    /// Print one JSON object per discovered receiver.
++    #[arg(long)]
++    json: bool,
+ }
+ 
+ #[derive(clap::Args)]
+@@ -139,16 +143,49 @@ pub async fn receive(bus: Option<&str>, args: ReceiveArgs) -> Result<ExitCode, S
+ }
+ 
+ /// `owly browse`.
+-pub async fn browse(args: BrowseArgs) -> Result<ExitCode, String> {
++pub async fn browse(bus: Option<&str>, args: BrowseArgs) -> Result<ExitCode, String> {
+     async {
+         let (iface, name) = args.on.resolve()?;
+         let _advert = advertise(args.no_ble).await;
+         let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
+-        browse_receivers(&iface, &sender, Duration::from_secs(args.seconds), |r| {
+-            println!("{:<14} {:?} ({})", r.instance, r.name, r.addr);
++        let lease = Lease::find(bus, &iface.name).await;
++        let limit = Duration::from_secs(args.seconds);
++        let deadline = tokio::time::Instant::now() + limit;
++        let seen = RefCell::new(BTreeSet::new());
++        let report = |r: &Listed| {
++            if seen.borrow_mut().insert(r.addr) {
++                if args.json {
++                    println!(
++                        "{}",
++                        serde_json::json!({
++                            "instance": r.instance,
++                            "name": r.name,
++                            "mac": r.mac.map(|mac| mac.to_string()),
++                        })
++                    );
++                } else {
++                    println!("{:<14} {:?} ({})", r.instance, r.name, r.addr);
++                }
++            }
+             false
+-        })
+-        .await?;
++        };
++        let by_mdns = browse_receivers(&iface, &sender, deadline, report);
++        match lease {
++            Ok(lease) => {
++                let by_peers =
++                    browse_peers(&iface, &sender, &lease, deadline, |peer| report(&peer));
++                let (result, ()) = tokio::join!(by_mdns, by_peers);
++                if let Err(e) = result {
++                    eprintln!("not browsing mDNS: {e}");
++                }
++            }
++            Err(e) => {
++                if iface.name == "awdl0" {
++                    eprintln!("not trying the radio's AWDL peers: {e}");
++                }
++                by_mdns.await?;
++            }
++        }
+         Ok(ExitCode::SUCCESS)
+     }
+     .await
+@@ -185,8 +222,8 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+     let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
+     let target = match mac {
+         Some(mac) => {
+-            let addr =
+-                SocketAddrV6::new(parse_mac(&mac)?.link_local(), AIRDROP_PORT, 0, iface.index);
++            let parsed_mac = parse_mac(&mac)?;
++            let addr = SocketAddrV6::new(parsed_mac.link_local(), AIRDROP_PORT, 0, iface.index);
+             let receiver = knock(&sender, addr, Duration::from_secs(seconds))
+                 .await?
+                 .ok_or_else(|| io::Error::other("the receiver at that address doesn't list us"))?;
+@@ -194,6 +231,7 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+                 instance: mac,
+                 name: receiver.computer_name,
+                 addr,
++                mac: Some(parsed_mac),
+                 // UP-1b: no TXT to say, and Apple receivers take DVZip.
+                 flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
+             }
+@@ -422,7 +460,7 @@ async fn find_receiver(
+     let by_mdns = async {
+         let mut chosen = None;
+         let mut others = BTreeSet::new();
+-        browse_receivers(iface, sender, limit, |r| {
++        browse_receivers(iface, sender, deadline, |r| {
+             let wanted = to.is_none_or(|t| same_name(t, &r.name) || t == r.instance);
+             if wanted {
+                 chosen = Some(r.clone());
+@@ -474,41 +512,64 @@ async fn knock_peers(
+     to: Option<&str>,
+     deadline: tokio::time::Instant,
+ ) -> io::Result<Listed> {
+-    let mut tried = std::collections::HashSet::new();
++    let mut chosen = None;
+     let mut others = BTreeSet::new();
++    browse_peers(iface, sender, lease, deadline, |receiver| {
++        if to.is_none_or(|t| same_name(t, &receiver.name) || t == receiver.instance) {
++            chosen = Some(receiver);
++            return true;
++        }
++        say_other(&mut others, to, &receiver.name);
++        false
++    })
++    .await;
++    chosen.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, no_peer(to, &others)))
++}
++
++/// Look for AirDrop receivers among the radio's current AWDL peers.
++async fn browse_peers(
++    iface: &Interface,
++    sender: &Sender,
++    lease: &Lease,
++    deadline: tokio::time::Instant,
++    mut on_listed: impl FnMut(Listed) -> bool,
++) {
++    let mut tried = std::collections::HashSet::new();
+     while tokio::time::Instant::now() < deadline {
+-        for mac in lease.peers().await {
++        let Ok(peers) = tokio::time::timeout_at(deadline, lease.peers()).await else {
++            return;
++        };
++        for mac in peers {
+             if tried.insert(mac) {
+                 eprintln!("trying AWDL peer {mac}");
+             }
+             let addr = SocketAddrV6::new(mac.link_local(), AIRDROP_PORT, 0, iface.index);
+-            let mac = mac.to_string();
+             // A peer that refuses fails at once; one that's silent mustn't
+             // hold up the others for long.
+             let wait = deadline
+                 .saturating_duration_since(tokio::time::Instant::now())
+                 .min(Duration::from_secs(3));
++            if wait.is_zero() {
++                return;
++            }
+             let Ok(Ok(Some(receiver))) = tokio::time::timeout(wait, sender.discover(addr)).await
+             else {
+                 continue;
+             };
+-            if to.is_none_or(|t| same_name(t, &receiver.computer_name) || t == mac) {
+-                return Ok(Listed {
+-                    instance: mac,
+-                    name: receiver.computer_name,
+-                    addr,
+-                    // UP-1b: no TXT to say, and Apple receivers take DVZip.
+-                    flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
+-                });
++            if on_listed(Listed {
++                instance: mac.to_string(),
++                name: receiver.computer_name,
++                addr,
++                mac: Some(mac),
++                // UP-1b: no TXT to say, and Apple receivers take DVZip.
++                flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
++            }) {
++                return;
+             }
+-            say_other(&mut others, to, &receiver.computer_name);
+         }
+-        tokio::time::sleep(Duration::from_millis(500)).await;
++        let next = tokio::time::Instant::now() + Duration::from_millis(500);
++        tokio::time::sleep_until(next.min(deadline)).await;
+     }
+-    Err(io::Error::new(
+-        io::ErrorKind::TimedOut,
+-        no_peer(to, &others),
+-    ))
+ }
+ 
+ /// Whether `to` is this name, with a straight and a curly apostrophe alike:
+@@ -544,6 +605,7 @@ struct Listed {
+     instance: String,
+     name: String,
+     addr: SocketAddrV6,
++    mac: Option<MacAddr>,
+     flags: u32,
+ }
+ 
+@@ -553,26 +615,31 @@ struct Listed {
+ async fn browse_receivers(
+     iface: &Interface,
+     sender: &Sender,
+-    limit: Duration,
++    deadline: tokio::time::Instant,
+     mut on_listed: impl FnMut(&Listed) -> bool,
+ ) -> io::Result<()> {
+     let mut browse = Mdns::new(iface.index).browse().await?;
+-    let deadline = tokio::time::Instant::now() + limit;
+     loop {
+         let event = tokio::select! {
+             event = browse.events.recv() => event,
+             () = tokio::time::sleep_until(deadline) => return Ok(()),
+         };
+-        let Some(BrowseEvent::Found(found)) = event else {
+-            continue;
++        let found = match event {
++            Some(BrowseEvent::Found(found)) => found,
++            Some(_) => continue,
++            None => return Ok(()),
+         };
+         let addr = SocketAddrV6::new(found.addr, found.port, 0, iface.index);
+-        match sender.discover(addr).await {
++        let Ok(result) = tokio::time::timeout_at(deadline, sender.discover(addr)).await else {
++            return Ok(());
++        };
++        match result {
+             Ok(Some(receiver)) => {
+                 let listed = Listed {
+                     instance: found.instance,
+                     name: receiver.computer_name,
+                     addr,
++                    mac: None,
+                     flags: found.flags,
+                 };
+                 if on_listed(&listed) {
+@@ -655,7 +722,7 @@ async fn run_receiver(
+                     Offer::Files(files) => {
+                         for f in files {
+                             eprintln!(
+-                                "  {:?} {} {}",
++                                "  {:?} {:?} {}",
+                                 f.name,
+                                 f.file_type,
+                                 f.size.map(|s| format!("{s} bytes")).unwrap_or_default()
+diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
+index 34014df..d2bcdd3 100644
+--- a/crates/owly-cli/src/main.rs
++++ b/crates/owly-cli/src/main.rs
+@@ -95,7 +95,7 @@ fn main() -> ExitCode {
+             Command::Radio(Radio::Peers) => radio::peers(bus).await,
+             Command::Receive(args) => airdrop::receive(bus, args).await,
+             Command::Send(args) => airdrop::send(bus, args).await,
+-            Command::Browse(args) => airdrop::browse(args).await,
++            Command::Browse(args) => airdrop::browse(bus, args).await,
+             Command::TestCard(args) => test_card::run(bus, args).await,
+             Command::Capture(args) => capture::run(args).await,
+         }

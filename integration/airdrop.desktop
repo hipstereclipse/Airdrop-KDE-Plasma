@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AirDrop
+Comment=Discover nearby AirDrop devices and share files
+Exec=airdrop-desktop %F
+Icon=airdrop-desktop
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true
+MimeType=application/octet-stream;
