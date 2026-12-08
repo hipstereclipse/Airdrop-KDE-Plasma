@@ -16,8 +16,8 @@ On an up-to-date Arch-based system, install the build and runtime dependencies. 
 
 ```sh
 sudo pacman -S --needed base-devel git rust pyside6 networkmanager polkit bluez iproute2 iputils
-git clone https://github.com/hipstereclipse/Airdrop-KDF-Plasma.git
-cd Airdrop-KDF-Plasma
+git clone https://github.com/hipstereclipse/Airdrop-KDE-Plasma.git
+cd Airdrop-KDE-Plasma
 ./scripts/build-owly.sh
 ```
 
