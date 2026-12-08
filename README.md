@@ -21,7 +21,7 @@ cd Airdrop-KDF-Plasma
 ./scripts/build-owly.sh
 ```
 
-The build script checks out [Owly 0.4.2 at a pinned commit](https://github.com/t4t5/owly/commit/0f2ca4087e6d938d823e76c856fcd04d0a0162b6) and applies this app's [discovery patch](third-party/owly/desktop-discovery.patch). The first build downloads Rust dependencies.
+The build script checks out [Owly 0.4.2 at a pinned commit](https://github.com/t4t5/owly/commit/0f2ca4087e6d938d823e76c856fcd04d0a0162b6) and applies the [discovery](third-party/owly/desktop-discovery.patch) and [receive progress](third-party/owly/receive-progress.patch) patches. The first build downloads Rust dependencies.
 
 ### 2. Install the radio service
 
@@ -49,9 +49,9 @@ Open **AirDrop** from Plasma's application launcher. The installer also adds **S
 
 **Send.** Drop files or folders into the queue, or use the file and folder pickers. On the Apple device, turn on Wi-Fi and Bluetooth, unlock it, and set AirDrop to **Everyone for 10 Minutes**. Click **Find devices**, select the recipient, choose **Send to selected**, and accept the offer on the receiving device. You can also enter a known device name manually. [Apple's AirDrop setup instructions](https://support.apple.com/en-am/119857)
 
-**Receive.** Open **Receive**, choose a device name and save folder if needed, then click **Start receiving**. Select the PC in the Apple device's AirDrop share sheet. Approve the request on the PC within 12 seconds. The default destination is the desktop's Downloads directory, inside its **AirDrop** folder.
+**Receive.** Open **Receive**, choose a device name and save folder if needed, then click **Start receiving**. Select the PC in the Apple device's AirDrop share sheet. Approve the request on the PC within 12 seconds. The status bar shows how much data has arrived, with a percentage when the sender reports file sizes. The default destination is the desktop's Downloads directory, inside its **AirDrop** folder.
 
-![AirDrop Receive view with a start button, an editable device name, and a configurable download folder](docs/screenshots/receive.jpg)
+![AirDrop Receive view with device and download settings, a live byte count, and a transfer progress bar](docs/screenshots/receive.jpg)
 
 **Review activity.** Open **Activity** for the last 50 recorded entries, or select **Diagnostics** to run a hardware check and copy the current session log. History is stored in the app's local user settings and can be cleared from that view. Failed sends keep the outgoing queue ready for another attempt.
 
@@ -69,6 +69,8 @@ Open **AirDrop** from Plasma's application launcher. The installer also adds **S
 | Scope of testing | Desktop flows are covered with simulated devices and transfers. A physical iPhone transfer for this desktop build is still unverified. |
 
 See the [Owly hardware notes](https://github.com/t4t5/owly#supported-hardware) and [Apple's current AirDrop requirements](https://support.apple.com/en-am/119857) for device-specific details.
+
+To stay online with an exclusive-mode adapter, connect the PC via Ethernet, or assign a second supported Wi-Fi adapter to AirDrop and keep the primary adapter on your router. Owly's shared mode also keeps Wi-Fi connected on supported hardware when the router uses channel 6, 44, or 149. [Owly radio modes and adapter selection](https://github.com/t4t5/owly#modes)
 
 ## Troubleshooting
 
@@ -95,4 +97,4 @@ QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s integration -v
 
 ## License and credits
 
-The desktop project uses the [Apache License 2.0](LICENSE). The radio and transfer backend is [Owly by T4T5](https://github.com/t4t5/owly), and its [MIT license notice](third-party/owly/LICENSE) accompanies the patch. The radio-buoy illustration was created for this app with ImageGen. [Artwork prompt](integration/assets/signal-buoy-prompt.txt)
+The desktop project uses the [Apache License 2.0](LICENSE). The radio and transfer backend is [Owly by T4T5](https://github.com/t4t5/owly), and its [MIT license notice](third-party/owly/LICENSE) accompanies the patches. The radio-buoy illustration was created for this app with ImageGen. [Artwork prompt](integration/assets/signal-buoy-prompt.txt)

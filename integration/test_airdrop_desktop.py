@@ -117,9 +117,18 @@ elif sys.argv[1] == "receive":
     answer = sys.stdin.readline().strip()
     note("answer=" + answer)
     if answer == "y":
+        assert "--json" in sys.argv
         photo = Path(sys.argv[sys.argv.index("--dir") + 1]) / "photo.jpg"
+        unknown = Path(__file__).with_name("unknown-size").exists()
+        total = None if unknown else 100
+        event = json.dumps({"event": "progress", "id": 1, "bytes": 25, "total": total})
+        print(event[:15], end="", flush=True)
+        time.sleep(.03)
+        print(event[15:], flush=True)
+        while not Path(__file__).with_name("finish-receive").exists(): time.sleep(.05)
+        print(json.dumps({"event": "progress", "id": 1, "bytes": 100, "total": total}), flush=True)
         photo.write_bytes(b"photo")
-        print(photo, flush=True)
+        print(json.dumps({"event": "received", "id": 1, "paths": [str(photo)]}), flush=True)
     while True: time.sleep(.05)
 elif sys.argv[1] == "browse":
     def stop_browse(*args):
@@ -178,14 +187,30 @@ elif sys.argv[1] == "doctor":
         self.assertIn("wifi restored", events)
         self.assertLess(events.index("receiver stopped"), events.index("radio releasing"))
 
-    def test_receive_approval_records_the_file(self):
+    def test_receive_reports_progress_before_recording_the_file(self):
         self.start()
         self.assertIn("seconds", self.window.prompt.informativeText())
         self.window.prompt.done(QMessageBox.Yes)
+        wait_until(lambda: self.window.progress.value() == 25)
+        self.assertIn("25 B / 100 B", self.window.progress_caption.text())
+        self.assertFalse(self.window.history)
+        self.stub.with_name("finish-receive").touch()
         wait_until(lambda: bool(self.window.history))
         self.assertEqual(self.window.history[0]["title"], "Received")
         self.assertEqual(self.window.history[0]["detail"], "photo.jpg")
         self.assertEqual((self.window.downloads / "photo.jpg").read_bytes(), b"photo")
+        self.assertTrue(self.window.progress.isHidden())
+        self.assertIn("100 B", self.window.status.text())
+
+    def test_receive_reports_byte_count_when_total_is_unknown(self):
+        self.stub.with_name("unknown-size").touch()
+        self.start()
+        self.window.prompt.done(QMessageBox.Yes)
+        wait_until(lambda: self.window.progress_caption.text() == "25 B received")
+        self.assertEqual(self.window.progress.maximum(), 0)
+        self.stub.with_name("finish-receive").touch()
+        wait_until(lambda: bool(self.window.history))
+        self.assertTrue(self.window.progress.isHidden())
 
     def test_expired_confirmation_cannot_send_stale_accept(self):
         self.start()

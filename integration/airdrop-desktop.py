@@ -104,7 +104,8 @@ class AirDropWindow(QMainWindow):
         self.missing_setup = []
         self.scan_buffer = b""
         self.receive_buffer = ""
-        self.receive_paths = ""
+        self.receive_events = ""
+        self.incoming = {}
         self.send_progress_buffer = ""
         self.outgoing = None
         self.prompt = None
@@ -439,7 +440,7 @@ class AirDropWindow(QMainWindow):
         if self.phase != "idle" or not self.refresh_setup_state() or not self.prepare_download_directory():
             return
         self.start_radio(lambda: self.start_transfer(
-            ["receive", "--dir", str(self.downloads), f"--name={self.device_name}"], receiving=True
+            ["receive", "--json", "--dir", str(self.downloads), f"--name={self.device_name}"], receiving=True
         ))
 
     def send(self, files=None):
@@ -598,7 +599,8 @@ class AirDropWindow(QMainWindow):
     def start_transfer(self, arguments, receiving=False):
         mode = "receive" if receiving else arguments[0]
         self.receive_buffer = ""
-        self.receive_paths = ""
+        self.receive_events = ""
+        self.incoming.clear()
         self.send_progress_buffer = ""
         process = QProcess(self)
         self.transfer = process
@@ -621,13 +623,13 @@ class AirDropWindow(QMainWindow):
     def transfer_output(self, process, mode, final=False):
         stdout = self.stdout_decoder.decode(bytes(process.readAllStandardOutput()), final)
         stderr = self.stderr_decoder.decode(bytes(process.readAllStandardError()), final)
-        self.say(stderr + stdout)
+        self.say(stderr if mode == "receive" else stderr + stdout)
         if mode == "receive":
-            self.receive_paths += stdout
-            lines = self.receive_paths.split("\n")
-            self.receive_paths = lines.pop()
-            for value in lines:
-                self.record_received_path(value)
+            self.receive_events += stdout
+            lines = self.receive_events.split("\n")
+            self.receive_events = lines.pop()
+            for line in lines:
+                self.handle_receive_event(line)
             if not self.stopping:
                 self.receive_buffer = (self.receive_buffer + stderr)[-20000:]
                 offer = prompt_offer(self.receive_buffer)
@@ -637,8 +639,75 @@ class AirDropWindow(QMainWindow):
         elif mode == "send" and not self.stopping:
             self.update_send_progress(stderr)
 
+    def handle_receive_event(self, line):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            self.say(line + "\n")
+            return
+        if not isinstance(event, dict) or type(event.get("id")) is not int:
+            return
+        transfer_id = event["id"]
+        kind = event.get("event")
+        if kind == "progress":
+            if self.stopping:
+                return
+            received, total = event.get("bytes"), event.get("total")
+            if type(received) is not int or received < 0:
+                return
+            if type(total) is not int or total <= 0 or total < received:
+                total = None
+            self.incoming[transfer_id] = (received, total)
+            self.show_receive_progress()
+        elif kind == "received":
+            progress = self.incoming.pop(transfer_id, None)
+            paths = event.get("paths")
+            names = []
+            if isinstance(paths, list):
+                for value in paths:
+                    if name := self.record_received_path(value):
+                        names.append(one_line(name))
+            if not self.stopping:
+                self.show_receive_progress()
+                if names and not self.incoming:
+                    items = names[0] if len(names) == 1 else f"{len(names)} items"
+                    size = f" ({readable_size(progress[0])})" if progress is not None else ""
+                    self.status.setText(f"Received {items}{size}. Ready for another transfer.")
+        elif kind == "failed":
+            self.incoming.pop(transfer_id, None)
+            if not self.stopping:
+                self.show_receive_progress()
+                if not self.incoming:
+                    self.status.setText("Incoming transfer failed. See Activity for diagnostics.")
+        elif kind == "urls":
+            self.say(line + "\n")
+
+    def show_receive_progress(self):
+        if not self.incoming:
+            self.progress.hide()
+            self.progress_caption.hide()
+            return
+        received = sum(count for count, _ in self.incoming.values())
+        totals = [total for _, total in self.incoming.values() if total is not None]
+        count = len(self.incoming)
+        status = f"Receiving {count} transfers…" if count > 1 else "Receiving files…"
+        if len(totals) == count:
+            total = sum(totals)
+            percent = received * 100 // total
+            self.progress.setRange(0, 100)
+            self.progress.setValue(percent)
+            self.progress_caption.setText(f"{readable_size(received)} / {readable_size(total)}  ·  {percent}%")
+            if percent == 100:
+                status = "Saving incoming files…"
+        else:
+            self.progress.setRange(0, 0)
+            self.progress_caption.setText(f"{readable_size(received)} received")
+        self.status.setText(status)
+        self.progress.show()
+        self.progress_caption.show()
+
     def record_received_path(self, value):
-        if not value.startswith("/") or "\x00" in value:
+        if not isinstance(value, str) or not value.startswith("/") or "\x00" in value:
             return
         try:
             path = Path(value).resolve(strict=True)
@@ -647,9 +716,9 @@ class AirDropWindow(QMainWindow):
                 return
         except (OSError, RuntimeError):
             return
+        self.say(f"{path}\n")
         self.record_activity("Received", path.name)
-        if not self.stopping:
-            self.status.setText(f"Received {one_line(path.name)}. Ready for another transfer.")
+        return path.name
 
     def update_send_progress(self, text):
         self.send_progress_buffer = (self.send_progress_buffer + text)[-3000:]
@@ -700,8 +769,8 @@ class AirDropWindow(QMainWindow):
         if self.transfer and self.transfer.state() == QProcess.Running:
             allowed = answer == QMessageBox.Yes and not self.stopping and time.monotonic() < self.prompt_deadline
             self.transfer.write(b"y\n" if allowed else b"n\n")
-            if allowed:
-                self.status.setText("Incoming transfer accepted…")
+            if allowed and not self.incoming:
+                self.status.setText("Accepted. Waiting for the sender to start uploading…")
 
     def transfer_finished(self, process, mode, code):
         self.transfer_output(process, mode, final=True)

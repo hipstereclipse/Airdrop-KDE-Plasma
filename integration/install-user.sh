@@ -6,15 +6,16 @@ data_dir=${XDG_DATA_HOME:-"$HOME/.local/share"}
 launcher="$HOME/.local/bin/airdrop-desktop"
 stage=${DESTDIR:-}
 browse_owly=${1:-"$source_dir/../build/owly/target/release/owly"}
-browse_supported() {
-  local help
-  [[ -x $1 ]] && help=$("$1" browse --help) && [[ $help == *--json* ]]
+helper_supported() {
+  local browse receive
+  [[ -x $1 ]] && browse=$("$1" browse --help) && receive=$("$1" receive --help) &&
+    [[ $browse == *--json* && $receive == *--json* ]]
 }
-if browse_supported "$browse_owly"; then
+if helper_supported "$browse_owly"; then
   if ! cmp -s "$browse_owly" "$stage$app_dir/owly"; then
     install -Dm755 "$browse_owly" "$stage$app_dir/owly"
   fi
-elif [[ $# -gt 0 ]] || ! browse_supported "$stage$app_dir/owly"; then
+elif [[ $# -gt 0 ]] || ! helper_supported "$stage$app_dir/owly"; then
   printf '%s\n' "Run ./scripts/build-owly.sh, then rerun this installer." >&2
   exit 1
 fi

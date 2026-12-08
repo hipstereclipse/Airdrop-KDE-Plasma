@@ -1,0 +1,340 @@
+diff --git a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
+index 3f93fe0..737d394 100644
+--- a/crates/owly-airdrop/src/driver/receiver.rs
++++ b/crates/owly-airdrop/src/driver/receiver.rs
+@@ -32,6 +32,7 @@ const MAX_PER_PEER: usize = 4;
+ /// 1 KiB/s, or it's ended: a trickle would otherwise hold it open for good.
+ const MIN_UPLOAD_BYTES: u64 = 32 << 10;
+ const RATE_WINDOW: Duration = Duration::from_secs(30);
++const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+ 
+ #[derive(Debug, Clone)]
+ pub struct Options {
+@@ -39,6 +40,8 @@ pub struct Options {
+     /// Where received files go.
+     pub destination: PathBuf,
+     pub max_connections: usize,
++    /// Report file bytes written to staging while an upload is in progress.
++    pub report_progress: bool,
+ }
+ 
+ impl Options {
+@@ -47,6 +50,7 @@ impl Options {
+             config,
+             destination,
+             max_connections: 16,
++            report_progress: false,
+         }
+     }
+ }
+@@ -86,6 +90,11 @@ pub enum ReceiverEvent {
+         id: u64,
+         urls: Vec<String>,
+     },
++    Progress {
++        id: u64,
++        bytes: u64,
++        total: Option<u64>,
++    },
+     Received {
+         id: u64,
+         paths: Vec<PathBuf>,
+@@ -278,6 +287,21 @@ struct Task {
+     peer: SocketAddrV6,
+ }
+ 
++fn offered_file_size(offer: &Offer) -> Option<u64> {
++    let Offer::Files(files) = offer else {
++        return None;
++    };
++    files
++        .iter()
++        .try_fold(0u64, |total, file| {
++            if file.is_directory {
++                return None;
++            }
++            total.checked_add(file.size?)
++        })
++        .filter(|&size| size != 0)
++}
++
+ impl Task {
+     async fn run(self, stream: TcpStream, held: &Held) -> io::Result<()> {
+         stream.set_nodelay(true)?;
+@@ -292,6 +316,9 @@ impl Task {
+         let mut staging: Option<Staging> = None;
+         let mut id = 0;
+         let mut eof = false;
++        let mut total = None;
++        let mut bytes_written = 0;
++        let mut next_progress = Instant::now();
+         // Upload bytes in the current rate window, and when it ends.
+         let mut window = (0u64, Instant::now() + RATE_WINDOW);
+         loop {
+@@ -332,6 +359,9 @@ impl Task {
+                             );
+                         }
+                         id = self.ids.fetch_add(1, Ordering::Relaxed);
++                        if self.options.report_progress {
++                            total = offered_file_size(&ask.offer);
++                        }
+                         held.update(|s| s.busy = true);
+                         let (reply, rx) = oneshot::channel();
+                         answer = Some(rx);
+@@ -357,6 +387,15 @@ impl Task {
+                         Ok(s) => {
+                             staging = Some(s);
+                             window = (0, Instant::now() + RATE_WINDOW);
++                            if self.options.report_progress {
++                                bytes_written = 0;
++                                next_progress = Instant::now();
++                                let _ = self.events.try_send(ReceiverEvent::Progress {
++                                    id,
++                                    bytes: 0,
++                                    total,
++                                });
++                            }
+                         }
+                         Err(e) => return self.fail(&mut tls, id, e).await,
+                     },
+@@ -374,6 +413,18 @@ impl Task {
+                         if let Err(e) = staging.as_mut().unwrap().write(&data).await {
+                             return self.fail(&mut tls, id, e).await;
+                         }
++                        if self.options.report_progress {
++                            bytes_written += data.len() as u64;
++                            let now = Instant::now();
++                            if now >= next_progress {
++                                next_progress = now + PROGRESS_INTERVAL;
++                                let _ = self.events.try_send(ReceiverEvent::Progress {
++                                    id,
++                                    bytes: bytes_written,
++                                    total: total.filter(|&size| size >= bytes_written),
++                                });
++                            }
++                        }
+                     }
+                     Event::EndFile => {
+                         if let Err(e) = staging.as_mut().unwrap().end_file().await {
+@@ -382,6 +433,16 @@ impl Task {
+                     }
+                     Event::UploadComplete => {
+                         held.update(|s| s.busy = false);
++                        if self.options.report_progress {
++                            let _ = self
++                                .events
++                                .send(ReceiverEvent::Progress {
++                                    id,
++                                    bytes: bytes_written,
++                                    total: total.filter(|&size| size >= bytes_written),
++                                })
++                                .await;
++                        }
+                         let result = staging.take().unwrap().finish().await;
+                         conn.finish_upload(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                         let event = match result {
+@@ -454,7 +515,14 @@ impl Task {
+                     conn.timeout();
+                 }
+                 () = sleep_until(idle), if !prompting && timer.is_none() => {
+-                    return Err(io::ErrorKind::TimedOut.into());
++                    let error = io::Error::from(io::ErrorKind::TimedOut);
++                    if staging.is_some() {
++                        let _ = self.events.send(ReceiverEvent::Failed {
++                            id,
++                            reason: error.to_string(),
++                        }).await;
++                    }
++                    return Err(error);
+                 }
+                 reply = async { answer.as_mut().unwrap().await }, if prompting => {
+                     answer = None;
+diff --git a/crates/owly-airdrop/tests/harness/mod.rs b/crates/owly-airdrop/tests/harness/mod.rs
+index 5712d14..b8a43e3 100644
+--- a/crates/owly-airdrop/tests/harness/mod.rs
++++ b/crates/owly-airdrop/tests/harness/mod.rs
+@@ -177,9 +177,14 @@ pub fn config() -> Config {
+ 
+ /// A receiver on `b`, serving in the background.
+ pub async fn receiver(veth: &Veth, config: Config) -> Running {
++    receiver_with_progress(veth, config, false).await
++}
++
++pub async fn receiver_with_progress(veth: &Veth, config: Config, report_progress: bool) -> Running {
+     let dest = tempfile::tempdir().unwrap();
+     let identity = Identity::generate().unwrap();
+-    let options = Options::new(config, dest.path().to_path_buf());
++    let mut options = Options::new(config, dest.path().to_path_buf());
++    options.report_progress = report_progress;
+     let (receiver, events) = Receiver::bind(veth.b.socket(PORT), &identity, options)
+         .await
+         .unwrap();
+diff --git a/crates/owly-airdrop/tests/loopback.rs b/crates/owly-airdrop/tests/loopback.rs
+index 47bd677..101904c 100644
+--- a/crates/owly-airdrop/tests/loopback.rs
++++ b/crates/owly-airdrop/tests/loopback.rs
+@@ -49,10 +49,14 @@ async fn ask_accepted(c: &mut Client, r: &mut Running, ask: &[u8]) {
+ 
+ /// An `/Ask` for one file, iOS 18 shape, with this transfer ID.
+ fn ask_for(name: &str, transfer_id: &str) -> Vec<u8> {
++    ask_for_size(name, transfer_id, 1)
++}
++
++fn ask_for_size(name: &str, transfer_id: &str, size: u64) -> Vec<u8> {
+     let offer = Offer::Files(vec![owly_airdrop::proto::messages::AskFile {
+         name: name.into(),
+         file_type: "public.data".into(),
+-        size: Some(1),
++        size: Some(size),
+         bom_path: format!("./{name}"),
+         is_directory: false,
+     }]);
+@@ -322,6 +326,53 @@ veth_test! {
+     }
+ }
+ 
++veth_test! {
++    async fn receive_progress_before_the_archive_finishes(veth: Veth) {
++        let mut receiver = receiver_with_progress(&veth, config(), true).await;
++        let mut client = connect(&veth).await;
++        let payload: Vec<u8> = (0..(256 << 10)).scan(0x4321_5678u32, |seed, _| {
++            *seed ^= *seed << 13;
++            *seed ^= *seed >> 17;
++            *seed ^= *seed << 5;
++            Some(*seed as u8)
++        }).collect();
++        let size = payload.len() as u64;
++        ask_accepted(&mut client, &mut receiver, &ask_for_size("movie", ID, size)).await;
++        let body = archive(&[(entry("./movie", 0o100644, size), &payload)]);
++        let request = upload(ID, "application/x-cpio", &body);
++        let halfway = request.len() / 2;
++        client.send(&request[..halfway]).await;
++
++        assert!(matches!(receiver.next(5).await,
++            ReceiverEvent::Progress { bytes: 0, total: Some(total), .. } if total == size));
++        let ReceiverEvent::Progress { id, bytes, total: Some(total) } = receiver.next(5).await else { panic!() };
++        assert_eq!(total, size);
++        assert!((1..size).contains(&bytes));
++        let destination = receiver.dest.path().join("movie");
++        assert!(!destination.exists());
++
++        client.send(&request[halfway..]).await;
++        let mut latest = bytes;
++        loop {
++            match receiver.next(5).await {
++                ReceiverEvent::Progress { id: update, bytes, .. } => {
++                    assert_eq!(update, id);
++                    assert!((latest..=size).contains(&bytes));
++                    latest = bytes;
++                }
++                ReceiverEvent::Received { id: completed, .. } => {
++                    assert_eq!(completed, id);
++                    assert_eq!(latest, size);
++                    break;
++                }
++                event => panic!("unexpected receiver event: {event:?}"),
++            }
++        }
++        assert_eq!(client.response().await.unwrap().status, 200);
++        assert_eq!(std::fs::read(destination).unwrap(), payload);
++    }
++}
++
+ // spec: T-UP-1, UP-5
+ veth_test! {
+     async fn upload_vectors_extract(veth: Veth) {
+diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
+index 2397bfa..f703cb3 100644
+--- a/crates/owly-cli/src/airdrop.rs
++++ b/crates/owly-cli/src/airdrop.rs
+@@ -72,6 +72,9 @@ pub struct ReceiveArgs {
+     /// to compare what Apple senders do with each (MDNS-5).
+     #[arg(long, default_value = "0x089", value_parser = parse_flags)]
+     flags: u32,
++    /// Print incoming transfer events as JSON lines, with prompts on stderr.
++    #[arg(long)]
++    json: bool,
+ }
+ 
+ #[derive(clap::Args)]
+@@ -664,6 +667,7 @@ async fn run_receiver(
+         accept,
+         no_mdns,
+         flags,
++        json,
+         ..
+     } = args;
+     let state = std::env::var_os("XDG_STATE_HOME")
+@@ -675,7 +679,9 @@ async fn run_receiver(
+     let mut config = Config::new(name.clone());
+     config.model_name = "Linux".into();
+     let addr = SocketAddrV6::new(iface.addr, port, 0, iface.index);
+-    let (receiver, mut events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
++    let mut options = Options::new(config, dir);
++    options.report_progress = json;
++    let (receiver, mut events) = Receiver::bind(addr, &identity, options).await?;
+     tokio::spawn(receiver.run());
+ 
+     let service_id = random_service_id()?;
+@@ -750,17 +756,54 @@ async fn run_receiver(
+             }
+             ReceiverEvent::Withdrawn { .. } => eprintln!("the request was withdrawn"),
+             // SEC-4: shown, never opened.
+-            ReceiverEvent::Urls { urls, .. } => {
+-                for u in urls {
+-                    println!("{u:?}");
++            ReceiverEvent::Urls { id, urls } => {
++                if json {
++                    println!(
++                        "{}",
++                        serde_json::json!({
++                            "event": "urls", "id": id, "urls": urls,
++                        })
++                    );
++                } else {
++                    for u in urls {
++                        println!("{u:?}");
++                    }
+                 }
+             }
+-            ReceiverEvent::Received { paths, .. } => {
+-                for p in paths {
+-                    println!("{}", p.display());
++            ReceiverEvent::Progress { id, bytes, total } => {
++                println!(
++                    "{}",
++                    serde_json::json!({
++                        "event": "progress", "id": id, "bytes": bytes, "total": total,
++                    })
++                );
++            }
++            ReceiverEvent::Received { id, paths } => {
++                if json {
++                    let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
++                    println!(
++                        "{}",
++                        serde_json::json!({
++                            "event": "received", "id": id, "paths": paths,
++                        })
++                    );
++                } else {
++                    for p in paths {
++                        println!("{}", p.display());
++                    }
++                }
++            }
++            ReceiverEvent::Failed { id, reason } => {
++                if json {
++                    println!(
++                        "{}",
++                        serde_json::json!({
++                            "event": "failed", "id": id,
++                        })
++                    );
+                 }
++                eprintln!("transfer failed: {reason}");
+             }
+-            ReceiverEvent::Failed { reason, .. } => eprintln!("transfer failed: {reason}"),
+         }
+     }
+ }
