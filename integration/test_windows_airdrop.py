@@ -59,7 +59,7 @@ class WindowsAirDropTests(unittest.TestCase):
         window.send_to_selected()
         self.assertEqual(session.commands[-1][0], "send")
         self.assertEqual(session.commands[-1][1]["peer"], "apple-peer")
-        self.assertEqual(session.commands[-1][1]["files"], [str(file)])
+        self.assertEqual(session.commands[-1][1]["files"], [str(file.resolve())])
         sent = {"event": "send", "id": window.send_id}
         session.event.emit({**sent, "state": "sending", "done": 3, "total": 7})
         self.assertEqual(window.progress.value(), 42)
