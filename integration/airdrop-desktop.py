@@ -11,6 +11,7 @@ import re
 import signal
 import sys
 import time
+from uuid import uuid4
 
 from PySide6.QtCore import QProcess, QSettings, QStandardPaths, QSysInfo, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 import airdrop_ui as view
+from windows_backend import WindowsSession, engine_path
 
 OWLY = "/usr/bin/owly"
 APP_DIRECTORY = Path(__file__).resolve().parent
@@ -573,13 +575,7 @@ class AirDropWindow(QMainWindow):
             return
         if self.phase == "idle" and not began_idle:
             return
-        if any(not (path.is_file() or path.is_dir()) for path in self.selected_files):
-            self.status.setText("A queued item is unavailable. Remove it and try again.")
-            self.update_queue()
-            return
-        names = {path.name for path in self.selected_files}
-        if len(names) != len(self.selected_files):
-            self.status.setText("Two queued items share a name. Send them in separate batches.")
+        if not self.validate_queue():
             return
         if self.phase == "searching":
             self.after_scan = (target, recipient)
@@ -589,6 +585,16 @@ class AirDropWindow(QMainWindow):
             self.start_send(target, recipient)
         elif target.startswith("--to="):
             self.start_radio(lambda: self.start_send(target, recipient))
+
+    def validate_queue(self):
+        if any(not (path.is_file() or path.is_dir()) for path in self.selected_files):
+            self.status.setText("A queued item is unavailable. Remove it and try again.")
+            self.update_queue()
+            return False
+        if len({path.name for path in self.selected_files}) != len(self.selected_files):
+            self.status.setText("Two queued items share a name. Send them in separate batches.")
+            return False
+        return True
 
     def start_send(self, target, recipient):
         self.release_timer.stop()
@@ -645,7 +651,10 @@ class AirDropWindow(QMainWindow):
         except ValueError:
             self.say(line + "\n")
             return
-        if not isinstance(event, dict) or type(event.get("id")) is not int:
+        self.apply_receive_event(event)
+
+    def apply_receive_event(self, event):
+        if not isinstance(event, dict) or type(event.get("id")) not in (int, str):
             return
         transfer_id = event["id"]
         kind = event.get("event")
@@ -707,7 +716,7 @@ class AirDropWindow(QMainWindow):
         self.progress_caption.show()
 
     def record_received_path(self, value):
-        if not isinstance(value, str) or not value.startswith("/") or "\x00" in value:
+        if not isinstance(value, str) or "\x00" in value or not Path(value).is_absolute():
             return
         try:
             path = Path(value).resolve(strict=True)
@@ -725,15 +734,20 @@ class AirDropWindow(QMainWindow):
         matches = list(PROGRESS.finditer(self.send_progress_buffer))
         if matches:
             sent, total = map(int, matches[-1].groups())
-            if total:
-                percent = min(100, sent * 100 // total)
-                self.progress.setRange(0, 100)
-                self.progress.setValue(percent)
-                self.progress_caption.setText(f"{readable_size(sent)} / {readable_size(total)}  ·  {percent}%")
-                self.progress_caption.show()
-                self.status.setText(f"Sending to {self.outgoing[0]}…")
+            self.show_send_progress(sent, total)
         elif re.search(r"(?:^|\n)accepted\n", self.send_progress_buffer):
             self.status.setText(f"Accepted by {self.outgoing[0]}. Preparing files…")
+
+    def show_send_progress(self, sent, total):
+        if total:
+            percent = min(100, sent * 100 // total)
+            self.progress.setRange(0, 100)
+            self.progress.setValue(percent)
+            self.progress_caption.setText(f"{readable_size(sent)} / {readable_size(total)}  ·  {percent}%")
+        else:
+            self.progress_caption.setText(f"{readable_size(sent)} sent")
+        self.progress_caption.show()
+        self.status.setText(f"Sending to {self.outgoing[0]}…")
 
     def approve_receive(self, message):
         prompt = QMessageBox(self)
@@ -888,11 +902,242 @@ class AirDropWindow(QMainWindow):
             event.accept()
 
 
+class WindowsAirDropWindow(AirDropWindow):
+    session_factory = WindowsSession
+
+    def __init__(self, files=(), settings=None):
+        self.request_id = None
+        self.send_id = None
+        self.peers = {}
+        super().__init__(files, settings)
+        self.manual_button.hide()
+        self.scan_timer = QTimer(self, interval=SCAN_SECONDS * 1000, singleShot=True)
+        self.scan_timer.timeout.connect(self.windows_scan_finished)
+
+    def refresh_setup_state(self):
+        executable = engine_path()
+        if executable is None or not executable.is_file():
+            message = "Install the NekoDrop 3.2.0 radio backend to use AirDrop."
+            if not self.missing_setup:
+                self.say(message + "\n")
+            self.missing_setup = [message]
+            self.set_phase("setup", message, warning=True)
+            return False
+        if self.missing_setup:
+            self.missing_setup.clear()
+            self.set_phase("idle", "Ready — AirDrop is off")
+        return True
+
+    def open_setup(self):
+        instructions = APP_DIRECTORY / "windows-setup.md"
+        if not instructions.is_file():
+            instructions = PROJECT_DIRECTORY / "windows/README.md"
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(instructions)))
+
+    def doctor(self):
+        self.show_page(2)
+        self.show_diagnostics(True)
+        executable = engine_path()
+        cli = executable.with_name("nekodrop-cli.exe") if executable else None
+        if self.phase != "idle" or self.transfer or not cli or not cli.is_file():
+            return
+        self.set_phase("diagnostics", "Checking the Windows radio service…")
+        process = QProcess(self)
+        self.transfer = process
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        process.readyReadStandardOutput.connect(
+            lambda: self.say(bytes(process.readAllStandardOutput()).decode("utf-8", "replace"))
+        )
+        process.finished.connect(lambda code, _: self.diagnostics_finished(code))
+        process.errorOccurred.connect(lambda error: self.diagnostics_finished(-1)
+                                      if error == QProcess.ProcessError.FailedToStart else None)
+        process.start(str(cli), ["status"])
+
+    def diagnostics_finished(self, code):
+        self.transfer.deleteLater()
+        self.transfer = None
+        if self.closing:
+            self.close()
+            return
+        message = "Radio service checked." if code == 0 else "Could not query the radio service. See diagnostics."
+        self.set_phase("idle", message, warning=code != 0)
+
+    def start_radio(self, action):
+        if self.radio or self.transfer or not self.refresh_setup_state() or not self.prepare_download_directory():
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Start AirDrop")
+        box.setText("Start the Windows AirDrop radio?")
+        box.setInformativeText("NekoDrop manages the adapter. On-demand mode can pause Wi-Fi during a transfer.")
+        box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() != QMessageBox.Ok or self.radio or self.transfer or self.closing:
+            return
+        if not (service_id := self.settings.value("windowsAirDropId", "", str)):
+            service_id = uuid4().hex[:12]
+            self.settings.setValue("windowsAirDropId", service_id)
+        self.pending = action
+        self.finish_notice = None
+        self.incoming.clear()
+        session = self.session_factory(self, engine_path(), self.device_name, self.downloads, service_id)
+        self.radio = session
+        session.event.connect(self.windows_event)
+        session.log.connect(self.say)
+        session.finished.connect(self.windows_finished)
+        self.set_phase("starting", "Starting the Windows AirDrop radio…")
+        session.start()
+
+    def receive(self):
+        if self.phase == "idle":
+            self.start_radio(lambda: self.set_phase("receiving", "Waiting for an incoming AirDrop request…"))
+
+    def start_scan(self):
+        self.release_timer.stop()
+        self.peers.clear()
+        self.devices.clear()
+        self.device_summary.setText("Looking for AirDrop receivers nearby.")
+        self.update_device_list("Searching…", "Keep the receiver awake with Wi-Fi and Bluetooth on.")
+        self.set_phase("searching", "Searching for nearby AirDrop devices…")
+        self.radio.command("look", on=True)
+        self.scan_timer.start()
+
+    def windows_scan_finished(self):
+        if self.phase != "searching":
+            return
+        count = self.devices.count()
+        self.device_summary.setText(f"{count} devices found." if count else "Search complete.")
+        if not count:
+            self.update_device_list("No devices found", "Unlock the receiver and check Everyone for 10 Minutes.")
+        self.set_phase("results", "Select a nearby device." if count else "No AirDrop devices found.")
+        self.release_timer.start()
+
+    def send_to(self, target, recipient):
+        if not self.selected_files:
+            self.pick_files()
+        if (self.phase not in ("searching", "results") or target not in self.peers
+                or not self.selected_files or not self.validate_queue()):
+            return
+        self.scan_timer.stop()
+        self.release_timer.stop()
+        self.outgoing = (recipient, list(self.selected_files))
+        self.send_id = uuid4().hex
+        self.set_phase("sending", f"Waiting for {recipient} to accept…")
+        self.radio.command("send", id=self.send_id, peer=target, files=list(map(str, self.selected_files)))
+
+    def windows_event(self, event):
+        if self.stopping:
+            return
+        kind = event.get("event")
+        transfer_id = event.get("id")
+        if kind == "link":
+            self.radio_ready = event.get("up") is True
+            if self.radio_ready and self.pending:
+                action, self.pending = self.pending, None
+                action()
+            elif not self.radio_ready and self.phase != "starting":
+                self.finish_notice = ("The Windows AirDrop link was interrupted.", True)
+                self.stop()
+        elif kind == "peer" and isinstance(transfer_id, str) and self.phase in ("searching", "results"):
+            if transfer_id not in self.peers:
+                self.peers[transfer_id] = QListWidgetItem()
+                self.peers[transfer_id].setData(Qt.UserRole, transfer_id)
+                self.devices.addItem(self.peers[transfer_id])
+            self.peers[transfer_id].setText(one_line(str(event.get("name") or "AirDrop device")))
+            self.device_stack.setCurrentIndex(1)
+        elif kind == "peer_gone" and isinstance(transfer_id, str) and transfer_id in self.peers:
+            self.devices.takeItem(self.devices.row(self.peers.pop(transfer_id)))
+            if not self.peers:
+                self.update_device_list("No devices found", "Keep the receiving device awake.")
+        elif kind == "asked" and isinstance(transfer_id, str):
+            self.windows_offer(transfer_id, event)
+        elif kind == "incoming" and self.phase == "receiving":
+            self.apply_receive_event({"id": transfer_id, "event": "progress",
+                                      "bytes": event.get("done"), "total": event.get("total")})
+        elif kind == "stored" and self.phase == "receiving":
+            names = event.get("names")
+            paths = [str(self.downloads / name) for name in names if isinstance(name, str)] if isinstance(names, list) else []
+            self.apply_receive_event({"id": transfer_id, "event": "received", "paths": paths})
+        elif kind == "lost" and isinstance(transfer_id, str) and transfer_id in self.incoming:
+            self.apply_receive_event({"id": transfer_id, "event": "failed"})
+        elif kind == "receiving" and self.phase == "receiving" and event.get("on") is False:
+            self.say(f"Receiver unavailable. {event.get('reason', '')}\n")
+            self.status.setText("The Windows receiver could not bind. See Activity for diagnostics.")
+        elif kind == "send" and self.send_id and transfer_id == self.send_id:
+            self.windows_send_event(event)
+        elif kind in ("fatal", "error"):
+            self.say(f"{event.get('reason', kind)}. {event.get('detail', '')}\n")
+
+    def windows_offer(self, transfer_id, event):
+        files = event.get("files")
+        if self.phase != "receiving" or self.prompt or not isinstance(files, list) or not files:
+            self.radio.command("answer", id=transfer_id, accept=False)
+            return
+        names = [str(item.get("name", "File"))[:240] for item in files[:12] if isinstance(item, dict)]
+        sender = one_line(str(event.get("sender") or "An AirDrop device"))[:100]
+        self.request_id = transfer_id
+        self.approve_receive(f"{sender} wants to send {len(files)} item(s).\n\n" + "\n".join(names))
+
+    def answer_receive(self, answer):
+        self.prompt_timer.stop()
+        prompt, self.prompt = self.prompt, None
+        prompt.deleteLater()
+        accepted = answer == QMessageBox.Yes and not self.stopping and time.monotonic() < self.prompt_deadline
+        if self.radio and self.request_id:
+            self.radio.command("answer", id=self.request_id, accept=accepted)
+            if accepted and not self.incoming:
+                self.status.setText("Accepted. Waiting for the sender to start uploading…")
+        self.request_id = None
+
+    def windows_send_event(self, event):
+        state = event.get("state")
+        if state == "sending":
+            done, total = event.get("done"), event.get("total")
+            if type(done) is int and done >= 0:
+                self.show_send_progress(done, total if type(total) is int and total > 0 else None)
+        elif state in ("done", "sent", "failed", "declined", "cancelled"):
+            if event.get("detail") or event.get("reason"):
+                self.say(f"{event.get('reason', '')}. {event.get('detail', '')}\n")
+            self.record_send_result(0 if state in ("done", "sent") else 1 if state == "declined" else 2)
+            self.stop()
+
+    def continue_stop(self):
+        self.scan_timer.stop()
+        if self.radio:
+            if self.send_id and self.outgoing:
+                self.radio.command("cancel", id=self.send_id)
+            self.radio.stop()
+        elif self.transfer:
+            self.transfer.kill()
+        else:
+            self.finish_stop()
+
+    def windows_finished(self, message):
+        session, self.radio = self.radio, None
+        session.deleteLater()
+        self.pending = self.request_id = self.send_id = self.outgoing = None
+        self.radio_ready = False
+        self.scan_timer.stop()
+        self.release_timer.stop()
+        self.peers.clear()
+        if self.prompt:
+            self.prompt.done(QMessageBox.No)
+        if message:
+            self.say(message + "\n")
+            self.finish_notice = (message, True)
+        self.finish_stop()
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("AirDrop")
     app.setDesktopFileName("airdrop")
-    window = AirDropWindow(sys.argv[1:])
+    window_class = WindowsAirDropWindow if sys.platform == "win32" else AirDropWindow
+    arguments = sys.argv[1:]
+    window = window_class([] if arguments == ["--smoke-test"] else arguments)
+    if arguments == ["--smoke-test"]:
+        window.show()
+        app.processEvents()
+        return 0 if not window.hero.art.isNull() and window.pages.count() == 3 else 1
     signal.signal(signal.SIGTERM, lambda *_: window.close())
     signal.signal(signal.SIGINT, lambda *_: window.close())
     signal_tick = QTimer(window)

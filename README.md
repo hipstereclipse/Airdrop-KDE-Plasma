@@ -6,6 +6,8 @@ Send files and folders to nearby AirDrop devices and receive files on Linux. The
 
 [Install](#install) · [Send and receive](#send-and-receive) · [Compatibility](#compatibility) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
+For the Windows x64 client and its radio requirements, see the [Windows setup guide](windows/README.md).
+
 ## Install
 
 These instructions target **CachyOS and Arch Linux with KDE Plasma**. You need a supported Wi-Fi adapter, NetworkManager, systemd, a local Polkit session, and PySide6 for the system Python. A Bluetooth LE adapter with BlueZ helps wake nearby Apple receivers. Check the [Owly hardware table](https://github.com/t4t5/owly#supported-hardware) for your driver, chipset, and operating mode before installing.
