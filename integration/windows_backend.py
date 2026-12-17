@@ -9,7 +9,6 @@ from pathlib import Path
 from PySide6.QtCore import QLockFile, QObject, QProcess, QStandardPaths, QTimer, Signal
 from PySide6.QtNetwork import QLocalSocket
 
-BACKEND_RELEASE = "https://github.com/zheznanohana/nekodrop/releases/tag/v3.2.0"
 MAX_EVENT_BYTES = 1024 * 1024
 
 
@@ -130,7 +129,7 @@ class WindowsSession(QObject):
         self.radio("status")
 
     def radio(self, action, **fields):
-        if self.trusted:
+        if self.trusted and self.service.state() == QLocalSocket.LocalSocketState.ConnectedState:
             self.service.write(self.encode({"do": action, **fields}))
             self.service.flush()
 

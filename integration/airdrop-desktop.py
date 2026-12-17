@@ -833,7 +833,8 @@ class AirDropWindow(QMainWindow):
         self.after_scan = None
         self.release_timer.stop()
         self.stopping = True
-        message = "Stopping AirDrop and reconnecting Wi-Fi…" if self.radio else "Stopping AirDrop…"
+        message = ("Stopping AirDrop and reconnecting Wi-Fi…" if isinstance(self.radio, QProcess)
+                   else "Stopping AirDrop…")
         self.set_phase("stopping", message)
         if self.prompt:
             self.prompt.done(QMessageBox.No)
@@ -1010,6 +1011,11 @@ class WindowsAirDropWindow(AirDropWindow):
             self.update_device_list("No devices found", "Unlock the receiver and check Everyone for 10 Minutes.")
         self.set_phase("results", "Select a nearby device." if count else "No AirDrop devices found.")
         self.release_timer.start()
+
+    def end_idle_search(self):
+        if self.phase == "results":
+            self.finish_notice = ("Search session expired. You can search again.", False)
+            self.stop()
 
     def send_to(self, target, recipient):
         if not self.selected_files:
